@@ -134,7 +134,8 @@ two menu bar icons.
 ```
 ~/.config/backbot/restic.conf     # configuration (written by `backbot configure`)
 ~/.config/backbot/exclude.list    # exclusion patterns
-~/.local/share/backbot/logs/      # backup logs
+~/.local/share/backbot/logs/      # one log per backup run
+~/.local/share/backbot/cache/     # restic metadata cache
 ~/.backbot/BackbotBar.app         # menu bar app (login item)
 ~/.aws/credentials                # AWS keys (profile: backbot)
 macOS Keychain                    # restic repo password (service: backbot-restic)
@@ -149,11 +150,14 @@ macOS Keychain                    # restic repo password (service: backbot-resti
 | `RESTIC_REPOSITORY` | — | `s3:s3.<region>.amazonaws.com/<bucket>` |
 | `AWS_PROFILE` | `backbot` | AWS CLI profile holding your keys |
 | `BACKUP_SOURCE` | `$HOME` | Directory to back up |
+| `BACKUP_HOST` | LocalHostName, minus any `-2`/`-3` rename suffix | Hostname recorded on snapshots. Pinned because macOS renames the Mac on network name clashes |
+| `SNAPSHOT_GROUP_BY` | `paths` | Grouping for parent lookup and retention; use `host,paths` if several Macs share one repo |
+| `RESTIC_CACHE_DIR` | `~/.local/share/backbot/cache` | restic's cache, kept out of `~/Library/Caches` so cache cleaners can't break a running backup |
 | `STORAGE_CLASS` | `GLACIER_IR` | `GLACIER_IR` (instant) or `DEEP_ARCHIVE` (cheapest, 12–48h thaw) |
 | `KEEP_LAST` / `KEEP_DAILY` / `KEEP_WEEKLY` / `KEEP_MONTHLY` | `3 / 7 / 4 / 12` | Retention policy |
 | `PRUNE_DAY` | `7` | Day (1–7) to run the heavier `forget --prune` |
 | `NOTIFY` | `terminal-notifier` | `terminal-notifier` or `none` |
-| `LOG_RETENTION_DAYS` | `90` | Auto-delete local logs older than this |
+| `LOG_RETENTION_DAYS` | `90` | Auto-delete local logs older than this (launchd's own `launchd-*.log` files are capped at 1 MB) |
 
 ## Cost Breakdown (500 GB)
 
@@ -192,7 +196,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.backbot.nightly.plis
 
 ## What Gets Backed Up
 
-Your entire home directory, minus caches and build artifacts (`node_modules`, `.git`, `__pycache__`, `build/`, `dist/`, `~/Library/Caches`, Docker data, VM images, etc.). Edit `~/.config/backbot/exclude.list` to adjust.
+Your entire home directory, minus caches and build artifacts (`node_modules`, `.git`, `__pycache__`, `build/`, `dist/`, `~/Library/Caches`, Docker data, VM images, cloud drives under `~/Library/CloudStorage`, etc.). Edit `~/.config/backbot/exclude.list` to adjust.
 
 `--exclude-caches` also skips any directory tagged with a `CACHEDIR.TAG` file.
 

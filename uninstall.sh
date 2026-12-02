@@ -8,7 +8,7 @@ MENUBAR_PATH="$HOME/Library/LaunchAgents/$MENUBAR_NAME.plist"
 SYMLINK_PATH="$HOME/.local/bin/backbot"
 INSTALL_DIR="$HOME/.backbot"
 CONFIG_DIR="$HOME/.config/backbot"
-LOG_DIR="$HOME/.local/share/backbot/logs"
+DATA_DIR="$HOME/.local/share/backbot"   # logs/ and the restic cache/
 
 echo "=== Backbot Uninstaller ==="
 echo
@@ -65,10 +65,10 @@ if [[ "${answer:-N}" =~ ^[Yy]$ ]]; then
     echo "  Removed"
 fi
 
-# ── Optional: remove logs ─────────────────────────────────────────────
-read -rp "Remove log directory ($LOG_DIR)? [y/N] " answer
+# ── Optional: remove logs + restic cache ─────────────────────────────
+read -rp "Remove logs and restic cache ($DATA_DIR)? [y/N] " answer
 if [[ "${answer:-N}" =~ ^[Yy]$ ]]; then
-    rm -rf "$LOG_DIR"
+    rm -rf "$DATA_DIR"
     echo "  Removed"
 fi
 
