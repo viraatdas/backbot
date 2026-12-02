@@ -14,6 +14,19 @@ AWS_PROFILE="backbot"
 # What to back up.
 BACKUP_SOURCE="$HOME"
 
+# Hostname recorded on snapshots. Defaults to this Mac's LocalHostName with
+# any Bonjour rename suffix (-2, -3, …) dropped, so it stays put.
+#BACKUP_HOST="My-MacBook-Pro"
+
+# How snapshots are grouped for parent lookup and retention. "paths" (default)
+# treats everything backed up from BACKUP_SOURCE as one history regardless of
+# hostname. Use "host,paths" if several Macs share one repository.
+#SNAPSHOT_GROUP_BY="paths"
+
+# restic's local metadata cache. Kept out of ~/Library/Caches, which cache
+# cleaners wipe — losing it mid-backup aborts the run.
+#RESTIC_CACHE_DIR="$HOME/.local/share/backbot/cache"
+
 # S3 storage class for uploaded objects.
 #   GLACIER_IR    — Glacier Instant Retrieval, instant restore, cheap (default)
 #   DEEP_ARCHIVE  — cheapest, but 12–48h thaw before restore

@@ -97,6 +97,12 @@ Library/IntelligencePlatform
 Library/DuetExpertCenter
 Library/Biome
 
+# === File Provider cloud drives (Dropbox, Google Drive, OneDrive, Stow, …) ===
+# Their content already lives in the provider's cloud, and an evicted
+# (dataless) file can't be read without downloading it again: restic logs
+# "resource deadlock avoided" for each one — thousands of lines a night.
+Library/CloudStorage
+
 # === Virtual machine images ===
 *.vmdk
 *.vdi

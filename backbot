@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="2.0.0-restic"
+VERSION="2.1.0-restic"
 INSTALL_DIR="$HOME/.backbot"
 CONFIG_DIR="$HOME/.config/backbot"
 CONFIG_FILE="$CONFIG_DIR/restic.conf"
@@ -11,7 +11,24 @@ LOG_DIR="$HOME/.local/share/backbot/logs"
 KEYCHAIN_SERVICE="backbot-restic"
 KEYCHAIN_ACCOUNT="backbot"
 
+# launchd appends the job's stdout/stderr to these files and never rotates
+# them; trim each back to its tail once it passes this size.
+LAUNCHD_LOG_MAX_BYTES=$((1024 * 1024))
+
 mkdir -p "$LOG_DIR"
+
+# A machine name that survives macOS's renames. When the Mac sees its own
+# Bonjour name on the network (typically after sleep/wake) it bumps it to
+# -2, -3, …, and `hostname` also picks up whatever the router hands out
+# (Mac.lan, Mac.attlocal.net). restic keys parent-snapshot lookup and
+# retention groups on the hostname, so every rename cost a full re-read of
+# $HOME and stranded the old snapshots in a group retention never trims.
+default_host() {
+    local h
+    h="$(scutil --get LocalHostName 2>/dev/null || hostname -s)"
+    [[ "$h" =~ ^(.+)-[0-9]+$ ]] && h="${BASH_REMATCH[1]}"
+    echo "$h"
+}
 
 [[ -f "$CONFIG_FILE" ]] && source "$CONFIG_FILE"
 
@@ -26,8 +43,17 @@ mkdir -p "$LOG_DIR"
 : "${NOTIFY:=terminal-notifier}"
 : "${PRUNE_DAY:=7}"
 : "${LOG_RETENTION_DAYS:=90}"
+: "${BACKUP_HOST:=$(default_host)}"
+# How snapshots are grouped for parent lookup and retention. "paths" treats
+# every snapshot of $BACKUP_SOURCE as one history whatever hostname it was
+# taken under; set "host,paths" if several Macs share one repository.
+: "${SNAPSHOT_GROUP_BY:=paths}"
+# Kept out of ~/Library/Caches, which cleaners (and the user) wipe wholesale:
+# losing it mid-run makes restic die with "unable to save snapshot: mkdir
+# …/index/…: no such file or directory".
+: "${RESTIC_CACHE_DIR:=$HOME/.local/share/backbot/cache}"
 
-export RESTIC_REPOSITORY RESTIC_PASSWORD_COMMAND
+export RESTIC_REPOSITORY RESTIC_PASSWORD_COMMAND RESTIC_CACHE_DIR
 # Honor a dedicated AWS profile if the user configured one
 [[ -n "${AWS_PROFILE:-}" ]] && export AWS_PROFILE
 
@@ -44,60 +70,93 @@ require_repo() {
     [[ -n "${RESTIC_REPOSITORY:-}" ]] || die "No repository configured. Run 'backbot configure' first."
 }
 
+prune_logs() {
+    find "$LOG_DIR" -name "backup-*.log" -mtime "+$LOG_RETENTION_DAYS" -delete 2>/dev/null || true
+
+    local f tmp
+    for f in "$LOG_DIR"/launchd-*.log; do
+        [[ -f "$f" ]] || continue
+        (( $(stat -f %z "$f") > LAUNCHD_LOG_MAX_BYTES )) || continue
+        # Rewrite in place rather than replace: launchd may still hold the
+        # file open, and a new inode would leave it writing to a ghost.
+        tmp="$(mktemp "$LOG_DIR/.trim.XXXXXX")"
+        tail -n 200 "$f" > "$tmp" && cat "$tmp" > "$f"
+        rm -f "$tmp"
+    done
+}
+
+# One backup + retention pass. Writes its report to stdout; the caller
+# decides where that goes.
+run_backup() {
+    local ts="$1" log="$2"
+    echo "=== backbot backup $ts ==="
+    echo "source: $BACKUP_SOURCE"
+    echo "host:   $BACKUP_HOST"
+    echo "repo:   $RESTIC_REPOSITORY"
+    echo "class:  $STORAGE_CLASS"
+    echo
+
+    # Capture restic's exit code without letting `set -e` abort on it.
+    # restic returns 3 when some source files were unreadable (e.g. iCloud
+    # bundles with "resource deadlock avoided") — that's a successful backup.
+    local rc=0
+    restic backup "$BACKUP_SOURCE" \
+        --host "$BACKUP_HOST" \
+        --group-by "$SNAPSHOT_GROUP_BY" \
+        --exclude-file="$EXCLUDE_FILE" \
+        --exclude-caches \
+        --exclude "$RESTIC_CACHE_DIR" \
+        --tag nightly \
+        -o s3.storage-class="$STORAGE_CLASS" 2>&1 || rc=$?
+
+    # restic exit codes: 0=clean, 3=completed with read warnings, other=failure
+    if [[ $rc -ne 0 && $rc -ne 3 ]]; then
+        notify "Backbot" "Backup FAILED (exit $rc) — check $log"
+        echo "FAILED (exit $rc)"
+        return 1
+    fi
+
+    local forget_args=(--group-by "$SNAPSHOT_GROUP_BY"
+        --keep-last "$KEEP_LAST" --keep-daily "$KEEP_DAILY"
+        --keep-weekly "$KEEP_WEEKLY" --keep-monthly "$KEEP_MONTHLY")
+
+    echo
+    local frc=0
+    if [[ "$(date +%u)" == "$PRUNE_DAY" ]]; then
+        echo "=== weekly forget + prune ==="
+        restic forget "${forget_args[@]}" --prune -o s3.storage-class="$STORAGE_CLASS" 2>&1 || frc=$?
+    else
+        echo "=== forget (no prune today) ==="
+        restic forget "${forget_args[@]}" 2>&1 || frc=$?
+    fi
+    [[ $frc -ne 0 ]] && echo "WARN: retention (forget) exited $frc — backup itself was fine"
+
+    echo
+    if [[ $rc -eq 3 ]]; then
+        notify "Backbot" "Backup complete (some files unreadable — see log)"
+        echo "DONE (with read warnings — exit 3)"
+    else
+        notify "Backbot" "Backup complete"
+        echo "DONE"
+    fi
+}
+
 cmd_backup() {
     require_repo
     local ts; ts=$(date +%Y%m%d-%H%M%S)
     local log="$LOG_DIR/backup-$ts.log"
-    echo "Logging to $log"
-    {
-        echo "=== backbot backup $ts ==="
-        echo "source: $BACKUP_SOURCE"
-        echo "repo:   $RESTIC_REPOSITORY"
-        echo "class:  $STORAGE_CLASS"
-        echo
-
-        # Capture restic's exit code without letting `set -e` abort on it.
-        # restic returns 3 when some source files were unreadable (e.g. iCloud
-        # bundles with "resource deadlock avoided") — that's a successful backup.
-        local rc=0
-        restic backup "$BACKUP_SOURCE" \
-            --exclude-file="$EXCLUDE_FILE" \
-            --exclude-caches \
-            --tag nightly \
-            -o s3.storage-class="$STORAGE_CLASS" 2>&1 || rc=$?
-
-        # restic exit codes: 0=clean, 3=completed with read warnings, other=failure
-        if [[ $rc -eq 0 || $rc -eq 3 ]]; then
-            local forget_args=(--keep-last "$KEEP_LAST" --keep-daily "$KEEP_DAILY" --keep-weekly "$KEEP_WEEKLY" --keep-monthly "$KEEP_MONTHLY")
-
-            echo
-            local frc=0
-            if [[ "$(date +%u)" == "$PRUNE_DAY" ]]; then
-                echo "=== weekly forget + prune ==="
-                restic forget "${forget_args[@]}" --prune -o s3.storage-class="$STORAGE_CLASS" 2>&1 || frc=$?
-            else
-                echo "=== forget (no prune today) ==="
-                restic forget "${forget_args[@]}" 2>&1 || frc=$?
-            fi
-            [[ $frc -ne 0 ]] && echo "WARN: retention (forget) exited $frc — backup itself was fine"
-
-            if [[ $rc -eq 3 ]]; then
-                notify "Backbot" "Backup complete (some files unreadable — see log)"
-                echo
-                echo "DONE (with read warnings — exit 3)"
-            else
-                notify "Backbot" "Backup complete"
-                echo
-                echo "DONE"
-            fi
-        else
-            notify "Backbot" "Backup FAILED (exit $rc) — check $log"
-            echo "FAILED (exit $rc)"
-            exit 1
-        fi
-    } 2>&1 | tee -a "$log"
-
-    find "$LOG_DIR" -name "backup-*.log" -mtime "+$LOG_RETENTION_DAYS" -delete 2>/dev/null || true
+    local rc=0
+    if [[ -t 1 ]]; then
+        echo "Logging to $log"
+        run_backup "$ts" "$log" 2>&1 | tee -a "$log" || rc=$?
+    else
+        # Not a terminal: under launchd stdout is launchd-stdout.log, so
+        # tee-ing there copied every backup log into one file that grew
+        # forever (95 MB and counting). The per-run log is the record.
+        run_backup "$ts" "$log" >> "$log" 2>&1 || rc=$?
+    fi
+    prune_logs
+    return "$rc"
 }
 
 # Interactive setup: AWS credentials, S3 bucket, repo password, restic init.
@@ -223,7 +282,9 @@ cmd_status() {
     echo "Version: $VERSION"
     echo "Repo:    ${RESTIC_REPOSITORY:-(not configured — run 'backbot configure')}"
     echo "Source:  $BACKUP_SOURCE"
+    echo "Host:    $BACKUP_HOST"
     echo "Class:   $STORAGE_CLASS"
+    echo "Cache:   $RESTIC_CACHE_DIR"
     echo "Profile: ${AWS_PROFILE:-(default)}"
     echo
     echo "--- Latest snapshot ---"
